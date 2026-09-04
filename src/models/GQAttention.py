@@ -19,7 +19,7 @@ def repeat_kv(x:torch.Tensor,n_rep: int) -> torch.Tensor:
     )
 class GQAttentionLLaDA(nn.Module):
   
-    def __init__(self, d_model: int, n_heads: int, max_seq_len: int,dropout: float = 0.1, n_kv_heads: Optional[int] = None,rope_base: float = 500000.0):
+    def __init__(self,d_model:int,n_heads:int,max_seq_len:int,is_flash:bool,attn_drop:float,n_kv_heads:Optional[int] = None,rope_base:float = 500000.0):
 
         super().__init__()
 
@@ -34,7 +34,8 @@ class GQAttentionLLaDA(nn.Module):
         self.head_dim = d_model // n_heads
         self.n_rep = n_heads // n_kv_heads
         self.d_model = d_model
-        self.dropout = dropout
+        self.is_flash = is_flash
+        self.attn_drop = nn.Dropout(attn_drop)
 
         self.wq = nn.Linear(d_model, n_heads * self.head_dim, bias=False)
         self.wk = nn.Linear(d_model, n_kv_heads * self.head_dim, bias=False)
@@ -45,9 +46,30 @@ class GQAttentionLLaDA(nn.Module):
         self.register_buffer("cos_cache", cos, persistent=False)
         self.register_buffer("sin_cache", sin, persistent=False)
 
-    def forward(self,x: torch.Tensor):
+    def _attention(self,q:torch.Tensor,k:torch.Tensor,v:torch.Tensor) -> torch.Tensor:
+
+        if self.is_flash:
+        
+            output = F.scaled_dot_product_attention(q,k,v,dropout_p=self.attn_drop.p if self.training else 0.0,is_causal=False)
+
+            return output
+
+        else:
+
+            logits = q @ k.trasnpose(-2,-1)
+            logits = logits / (self.head_dim ** 0.5)
+            weights = torch.softmax(logits,dim=-1)
+            weights = self.attn_drop(weights)
+            output = weights @ v
+
+            return output 
+
+    def forward(self,x:torch.Tensor):
     
-        batch, seq_len, _ = x.shape
+        batch,seq_len,_ = x.shape
+
+        assert seq_len <= self.max_seq_len,(f"Sequence length ({seq_len}) exceeds max_seq_len ({self.max_seq_len}).")
+
         q = self.wq(x).view(batch, seq_len, self.n_heads, self.head_dim).transpose(1, 2)
         k = self.wk(x).view(batch, seq_len, self.n_kv_heads, self.head_dim).transpose(1, 2)
         v = self.wv(x).view(batch, seq_len, self.n_kv_heads, self.head_dim).transpose(1, 2)
@@ -58,7 +80,7 @@ class GQAttentionLLaDA(nn.Module):
         k = repeat_kv(k, self.n_rep)
         v = repeat_kv(v, self.n_rep)
 
-        output = F.scaled_dot_product_attention(q, k, v,dropout_p=self.dropout if self.training else 0.0,is_causal=False)
-        output = output.transpose(1, 2).contiguous().view(batch, seq_len, self.d_model)
+        output = self._attention(q,k,v)
+        output = output.transpose(1,2).contiguous().view(batch,seq_len,self.d_model)
 
         return self.wo(output)
